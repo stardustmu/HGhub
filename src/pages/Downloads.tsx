@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { cover as coverUrl, downloads as dl, dlKey, fmtBytes, type DownloadItem } from "../api";
+import { cover as coverUrl, downloads as dl, dlKey, fmtBytes, type DownloadItem, type ExportInfo } from "../api";
 import { useDownloads } from "../hooks";
 import { useStore } from "../store";
 import { Empty, Img } from "../components/ui";
@@ -19,6 +19,8 @@ export default function Downloads({ onBack }: { onBack: () => void; wide: boolea
   const { push, toast } = useStore();
   const { items, refresh } = useDownloads(true, 900);
   const [removing, setRemoving] = useState("");
+  const [exporting, setExporting] = useState("");
+  const [lastExport, setLastExport] = useState<ExportInfo | null>(null);
 
   const groups = useMemo<Group[]>(() => {
     const map = new Map<number, Group>();
@@ -66,6 +68,26 @@ export default function Downloads({ onBack }: { onBack: () => void; wide: boolea
     refresh();
   };
 
+  const exportEp = async (it: DownloadItem) => {
+    if (exporting) return;
+    const k = dlKey(it.video_id, it.ep);
+    setExporting(k);
+    try {
+      const info = await dl.exportMp4(it.video_id, it.ep);
+      setLastExport(info);
+      toast(
+        info.via === "ffmpeg"
+          ? `已导出 ${info.name} · ${fmtBytes(info.bytes)}`
+          : `本机没有 ffmpeg，已合并为 ${info.name}（${info.ext.toUpperCase()} 单文件）`,
+        "ok",
+      );
+    } catch (e) {
+      toast((e as Error).message || "导出失败", "info");
+    } finally {
+      setExporting("");
+    }
+  };
+
   return (
     <div className="absolute inset-0 bg-bg flex flex-col">
       <div className="shrink-0 px-4 pb-2 flex items-center" style={{ paddingTop: "calc(var(--sat, 0px) + 14px)" }}>
@@ -80,6 +102,25 @@ export default function Downloads({ onBack }: { onBack: () => void; wide: boolea
           </div>
         </div>
       </div>
+
+      {lastExport && (
+        <div className="shrink-0 mx-4 mb-2 rounded-(--r-sm) bg-s3 px-3 py-2">
+          <div className="flex items-center gap-2">
+            <span className="text-[11px] font-semibold text-on truncate">
+              已导出 {lastExport.name} · {fmtBytes(lastExport.bytes)}
+            </span>
+            <button
+              onClick={() => navigator.clipboard?.writeText(lastExport.path).then(() => toast("路径已复制", "ok")).catch(() => {})}
+              className="ml-auto shrink-0 text-[10px] text-primary pressable">
+              复制路径
+            </button>
+          </div>
+          <div className="text-[10px] text-mut mt-1 break-all select-text">{lastExport.path}</div>
+          {lastExport.via !== "ffmpeg" && (
+            <div className="text-[10px] text-dim mt-1">未找到 ffmpeg，本次是无损拼接（未重封装为 MP4）</div>
+          )}
+        </div>
+      )}
 
       <div className="flex-1 scroll-y px-4 pt-2 pb-24">
         {groups.length === 0 ? (
@@ -120,6 +161,16 @@ export default function Downloads({ onBack }: { onBack: () => void; wide: boolea
                         ) : (
                           <button onClick={() => play(it)} className="text-[10.5px] font-semibold text-on/85 pressable">
                             第 {it.ep} 集
+                          </button>
+                        )}
+                        {it.status === "done" && (
+                          <button
+                            onClick={() => exportEp(it)}
+                            disabled={!!exporting}
+                            aria-label={`导出第 ${it.ep} 集为视频文件`}
+                            title="把这一集合并成单个视频文件"
+                            className="h-6 px-1.5 rounded-full text-[9px] font-bold text-primary bg-primary/15 pressable disabled:opacity-40">
+                            {exporting === key ? "…" : "MP4"}
                           </button>
                         )}
                         <button

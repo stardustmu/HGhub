@@ -15,7 +15,11 @@
 //! 把视频留在自己的盘上，而不是塞进系统盘的用户目录。
 //!
 //! 下载时就解密（而不是保留密文 + key），好处有两个：key 地址带时效签名、过期就废；
-//! 明文分片后续要做 MP4 导出时直接顺序拼接即可，不需要再碰 AES。
+//! 导出 MP4 时分片已是明文，不需要再碰 AES（见文末「导出为单个视频文件」）。
+//!
+//! 导出结果落在 `<下载根目录>/exports/`：有 ffmpeg 时用 `-c copy` 把本地播放列表
+//! 无损重封装成标准 MP4；没有 ffmpeg（如 Android、开发环境）时退化为无损拼接——
+//! fMP4 源拼出来仍是合法 MP4，TS 源得到的则是单个 MPEG-TS 文件。
 
 use crate::media::LOCAL_ORIGIN;
 use crate::net::fetch_bytes;
@@ -552,7 +556,10 @@ fn attributes(line: &str) -> HashMap<String, String> {
     let mut push = |part: &str| {
         if let Some((k, v)) = part.split_once('=') {
             let v = v.trim();
-            let v = v.strip_prefix('"').and_then(|x| x.strip_suffix('"')).unwrap_or(v);
+            let v = v
+                .strip_prefix('"')
+                .and_then(|x| x.strip_suffix('"'))
+                .unwrap_or(v);
             map.insert(k.trim().to_ascii_uppercase(), v.to_string());
         }
     };
@@ -571,7 +578,10 @@ fn attributes(line: &str) -> HashMap<String, String> {
 }
 
 fn parse_iv(text: &str) -> Option<[u8; 16]> {
-    let hex = text.trim().trim_start_matches("0x").trim_start_matches("0X");
+    let hex = text
+        .trim()
+        .trim_start_matches("0x")
+        .trim_start_matches("0X");
     if hex.len() != 32 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
@@ -619,7 +629,10 @@ fn parse_media(base: &str, text: &str) -> Media {
         }
         if line.starts_with("#EXT-X-KEY:") {
             let attrs = attributes(line);
-            let m = attrs.get("METHOD").cloned().unwrap_or_else(|| "NONE".into());
+            let m = attrs
+                .get("METHOD")
+                .cloned()
+                .unwrap_or_else(|| "NONE".into());
             if m.eq_ignore_ascii_case("NONE") {
                 method = m;
                 media.key = None;
@@ -732,7 +745,10 @@ fn aes128_cbc_decrypt(key: &[u8], iv: &[u8; 16], data: &[u8]) -> Result<Vec<u8>,
     /* PKCS#7 去填充；不规范的空填充保持原样，免得把有效数据截断 */
     if let Some(&pad) = out.last() {
         let p = pad as usize;
-        if p > 0 && p <= 16 && out.len() >= p && out[out.len() - p..].iter().all(|b| *b as usize == p)
+        if p > 0
+            && p <= 16
+            && out.len() >= p
+            && out[out.len() - p..].iter().all(|b| *b as usize == p)
         {
             out.truncate(out.len() - p);
         }
@@ -794,7 +810,10 @@ pub fn download_list() -> Vec<Entry> {
             if t.status == "done" {
                 continue;
             }
-            if items.iter().any(|i| i.video_id == t.video_id && i.ep == t.ep) {
+            if items
+                .iter()
+                .any(|i| i.video_id == t.video_id && i.ep == t.ep)
+            {
                 continue;
             }
             items.push(Entry {
@@ -857,9 +876,312 @@ pub fn download_local_url(video_id: i64, ep: u32) -> Option<String> {
     Some(format!("{LOCAL_ORIGIN}/dl?u={}", enc(&rel)))
 }
 
+/* ─────────────────── 导出为单个视频文件 ─────────────────── */
+
+/// `via = "ffmpeg"` 表示做了容器重封装（标准 MP4）；`via = "concat"` 表示只是
+/// 把已解密分片顺序拼接（fMP4 源仍是 MP4，TS 源是 `.ts`）。
+#[derive(Serialize)]
+pub struct ExportInfo {
+    pub path: String,
+    pub name: String,
+    pub bytes: u64,
+    pub ext: String,
+    pub via: String,
+}
+
+/// 标题里可能有 `/ : * ?` 之类不能当 Windows 文件名的字符。
+fn safe_filename(s: &str) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        if matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || ch.is_control() {
+            out.push('_');
+        } else {
+            out.push(ch);
+        }
+        if out.chars().count() >= 60 {
+            break;
+        }
+    }
+    let t = out.trim().trim_end_matches('.').to_string();
+    if t.is_empty() {
+        "视频".into()
+    } else {
+        t
+    }
+}
+
+/// 从本地播放列表里取分片顺序。只认文件名，不接受路径，避免被人改写成任意文件。
+fn local_segments(dir: &Path) -> Result<(Vec<PathBuf>, bool, Option<PathBuf>), String> {
+    let text = std::fs::read_to_string(dir.join("index.m3u8"))
+        .map_err(|e| format!("读取本地播放列表失败：{e}"))?;
+    let mut segs = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let name = Path::new(line)
+            .file_name()
+            .and_then(|x| x.to_str())
+            .unwrap_or("")
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let p = dir.join(&name);
+        if p.is_file() {
+            segs.push(p);
+        }
+    }
+    if segs.is_empty() {
+        return Err("本地没有可合并的分片".into());
+    }
+    let fmp4 = text.contains("#EXT-X-MAP:");
+    let init = if fmp4 {
+        let p = dir.join("init.mp4");
+        if p.is_file() {
+            Some(p)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Ok((segs, fmp4, init))
+}
+
+/// 无损拼接：不解码、不重编码，纯粹按播放顺序把字节接起来。
+fn concat_segments(out: &Path, segs: &[PathBuf], init: Option<&PathBuf>) -> Result<u64, String> {
+    use std::io::copy;
+    let mut dst = std::fs::File::create(out).map_err(|e| format!("创建输出文件失败：{e}"))?;
+    let mut total = 0u64;
+    let mut parts: Vec<&PathBuf> = Vec::with_capacity(segs.len() + 1);
+    if let Some(p) = init {
+        parts.push(p);
+    }
+    for s in segs {
+        parts.push(s);
+    }
+    for p in parts {
+        let mut src = std::fs::File::open(p).map_err(|e| format!("读取分片失败：{e}"))?;
+        total += copy(&mut src, &mut dst).map_err(|e| format!("写入失败：{e}"))?;
+    }
+    drop(dst);
+    Ok(total)
+}
+
+/// 找 ffmpeg：优先安装包内置（Tauri 把 bundle.resources 放到 exe 同级或其子目录），
+/// 其次系统 PATH。刻意不依赖 Tauri 的 resource resolver，路径布局变了也能找到。
+fn ffmpeg_exe() -> Option<PathBuf> {
+    let name = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let direct = dir.join(name);
+            if direct.is_file() {
+                return Some(direct);
+            }
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for entry in rd.flatten() {
+                    if entry.path().is_dir() {
+                        let p = entry.path().join(name);
+                        if p.is_file() {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let p = dir.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// `-c copy` 只换容器不重新编码，几十秒的一集通常一两秒就完事。
+fn run_ffmpeg(ffmpeg: &Path, playlist: &Path, out: &Path) -> Result<(), String> {
+    let build = |with_bsf: bool| {
+        let mut c = std::process::Command::new(ffmpeg);
+        c.args([
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-protocol_whitelist",
+            "file,crypto,data",
+            "-allowed_extensions",
+            "ALL",
+            "-i",
+        ]);
+        c.arg(playlist);
+        c.args([
+            "-map",
+            "0:v:0?",
+            "-map",
+            "0:a:0?",
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+        ]);
+        // 老版本把 ADTS(AAC in TS) 塞进 MP4 需要这个 bitstream filter，
+        // 新版已自动处理；先试带，失败再试不带。
+        if with_bsf {
+            c.args(["-bsf:a", "aac_adtstoasc"]);
+        }
+        c.arg(out);
+        c.stdout(std::process::Stdio::null());
+        c.stderr(std::process::Stdio::piped());
+        c
+    };
+    let mut last = String::new();
+    for with_bsf in [true, false] {
+        match build(with_bsf).output() {
+            Ok(o)
+                if o.status.success()
+                    && std::fs::metadata(out).map(|m| m.len() > 0).unwrap_or(false) =>
+            {
+                return Ok(());
+            }
+            Ok(o) => {
+                last = String::from_utf8_lossy(&o.stderr)
+                    .chars()
+                    .take(300)
+                    .collect();
+                let _ = std::fs::remove_file(out);
+            }
+            Err(e) => return Err(format!("启动 ffmpeg 失败：{e}")),
+        }
+    }
+    Err(format!("ffmpeg 重封装失败：{last}"))
+}
+
+fn do_export(video_id: i64, ep: u32) -> Result<ExportInfo, String> {
+    let dir = ep_dir(video_id, ep).ok_or_else(|| "下载目录尚未就绪".to_string())?;
+    let playlist = dir.join("index.m3u8");
+    if !playlist.is_file() {
+        return Err("这一集还没下载完成".into());
+    }
+    let (segs, fmp4, init) = local_segments(&dir)?;
+
+    let title = std::fs::read_to_string(dir.join("meta.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Meta>(&t).ok())
+        .map(|m| m.title)
+        .unwrap_or_default();
+    let stem = format!("{}_第{ep}集", safe_filename(&title));
+
+    let exports = root()
+        .ok_or_else(|| "下载目录尚未就绪".to_string())?
+        .join("exports");
+    std::fs::create_dir_all(&exports).map_err(|e| format!("创建导出目录失败：{e}"))?;
+
+    if let Some(ffmpeg) = ffmpeg_exe() {
+        let out = exports.join(format!("{stem}.mp4"));
+        match run_ffmpeg(&ffmpeg, &playlist, &out) {
+            Ok(()) => {
+                let bytes = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+                return Ok(ExportInfo {
+                    path: out.to_string_lossy().into_owned(),
+                    name: format!("{stem}.mp4"),
+                    bytes,
+                    ext: "mp4".into(),
+                    via: "ffmpeg".into(),
+                });
+            }
+            Err(e) => {
+                eprintln!("[export] {e}，改用无损拼接");
+                let _ = std::fs::remove_file(&out);
+            }
+        }
+    }
+
+    // 没有 ffmpeg：fMP4 的 init.mp4 + moof/mdat 顺序拼接本身就是合法 MP4；
+    // TS 源按顺序串联也是合法的 MPEG-TS，只是不能叫 .mp4。
+    let ext = if fmp4 { "mp4" } else { "ts" };
+    let out = exports.join(format!("{stem}.{ext}"));
+    let bytes = concat_segments(&out, &segs, init.as_ref())?;
+    Ok(ExportInfo {
+        path: out.to_string_lossy().into_owned(),
+        name: format!("{stem}.{ext}"),
+        bytes,
+        ext: ext.into(),
+        via: "concat".into(),
+    })
+}
+
+#[tauri::command]
+pub async fn download_export(video_id: i64, ep: u32) -> Result<ExportInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || do_export(video_id, ep))
+        .await
+        .map_err(|e| format!("导出任务异常：{e}"))?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_reads_local_playlist_in_order_and_concats() {
+        let dir = std::env::temp_dir().join("hghub_export_concat_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("seg-00000.ts"), b"aaaa").unwrap();
+        std::fs::write(dir.join("seg-00001.ts"), b"bbbb").unwrap();
+        std::fs::write(
+            dir.join("index.m3u8"),
+            "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n\
+             #EXTINF:4.000,\nseg-00000.ts\n#EXTINF:4.000,\nseg-00001.ts\n#EXT-X-ENDLIST\n",
+        )
+        .unwrap();
+
+        let (segs, fmp4, init) = local_segments(&dir).unwrap();
+        assert_eq!(segs.len(), 2);
+        assert!(!fmp4, "TS 源不该被当成 fMP4");
+        assert!(init.is_none());
+        assert!(segs[0].ends_with("seg-00000.ts"), "必须按播放顺序");
+
+        let out = dir.join("joined.ts");
+        let n = concat_segments(&out, &segs, init.as_ref()).unwrap();
+        assert_eq!(n, 8);
+        assert_eq!(std::fs::read(&out).unwrap(), b"aaaabbbb".to_vec());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_recognizes_fmp4_and_sanitizes_filename() {
+        let dir = std::env::temp_dir().join("hghub_export_fmp4_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("init.mp4"), b"INIT").unwrap();
+        std::fs::write(dir.join("seg-00000.m4s"), b"MOOF").unwrap();
+        std::fs::write(
+            dir.join("index.m3u8"),
+            "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-MAP:URI=\"init.mp4\"\n\
+             #EXTINF:4.000,\nseg-00000.m4s\n#EXT-X-ENDLIST\n",
+        )
+        .unwrap();
+        let (segs, fmp4, init) = local_segments(&dir).unwrap();
+        assert_eq!(segs.len(), 1);
+        assert!(fmp4);
+        assert!(init.is_some());
+        let out = dir.join("joined.mp4");
+        assert_eq!(concat_segments(&out, &segs, init.as_ref()).unwrap(), 8);
+        assert_eq!(std::fs::read(&out).unwrap(), b"INITMOOF".to_vec());
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(safe_filename("a/b:c?d"), "a_b_c_d");
+        assert_eq!(safe_filename(""), "视频");
+    }
 
     #[test]
     fn parses_key_map_and_segments() {
@@ -869,13 +1191,13 @@ mod tests {
                     #EXTINF:4.000,\nseg-1.m4s\n#EXTINF:4.000,\nseg-2.m4s\n#EXT-X-ENDLIST\n";
         let media = parse_media("https://cdn.example/a/b/list.m3u8", text);
         assert_eq!(media.segments.len(), 2);
-        assert_eq!(
-            media.segments[0].uri,
-            "https://cdn.example/a/b/seg-1.m4s"
-        );
+        assert_eq!(media.segments[0].uri, "https://cdn.example/a/b/seg-1.m4s");
         assert_eq!(media.segments[0].seq, 5);
         assert_eq!(media.segments[1].seq, 6);
-        assert_eq!(media.init.as_deref(), Some("https://cdn.example/a/b/init.mp4"));
+        assert_eq!(
+            media.init.as_deref(),
+            Some("https://cdn.example/a/b/init.mp4")
+        );
         let key = media.key.as_ref().expect("key");
         assert!(key.uri.ends_with("k.bin?auth_key=1"));
         assert_eq!(key.iv.expect("iv")[0], 0x01);
