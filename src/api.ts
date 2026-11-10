@@ -117,6 +117,57 @@ export const api = {
   openUrl: (url: string) => call<void>("open_url", { url }),
 };
 
+/* ── 离线下载 ───────────────────────────────────────────── */
+
+/** 一集的下载状态。`status` 为 done 的条目还在磁盘上，其余来自内存任务表。 */
+export type DownloadItem = {
+  video_id: number;
+  ep: number;
+  title: string;
+  cover: string;
+  bytes: number;
+  segs: number;
+  at: number;
+  status: "queued" | "running" | "done" | "error" | "canceled";
+  progress: number;
+  error: string;
+};
+
+/** 下载任务的主键，与 Rust 侧 `<video_id>:<ep>` 一致 */
+export const dlKey = (videoId: number, ep: number) => `${videoId}:${ep}`;
+
+export const fmtBytes = (n?: number) => {
+  const v = Number(n) || 0;
+  if (v >= 1024 * 1024 * 1024) return `${(v / 1024 / 1024 / 1024).toFixed(2)} GB`;
+  if (v >= 1024 * 1024) return `${(v / 1024 / 1024).toFixed(1)} MB`;
+  if (v >= 1024) return `${Math.round(v / 1024)} KB`;
+  return `${v} B`;
+};
+
+/** 离线下载目录信息（Rust 侧 `download_dir` 返回） */
+export type DownloadDir = {
+  path: string;
+  /** 默认目录：程序所在目录下的 downloads（不可写时退回应用数据目录） */
+  default_path: string;
+  /** true = 用户在设置里手动指定过 */
+  custom: boolean;
+  writable: boolean;
+};
+
+export const downloads = {
+  list: () => invoke<DownloadItem[]>("download_list"),
+  start: (videoId: number, ep: number, title: string, cover: string, url: string) =>
+    invoke<string>("download_start", { videoId, ep, title, cover, url }),
+  cancel: (key: string) => invoke<void>("download_cancel", { key }),
+  remove: (videoId: number, ep: number) => invoke<void>("download_delete", { videoId, ep }),
+  /** 已离线则返回本地播放列表地址（`<LOCAL>/dl?u=…`），否则 null */
+  localUrl: (videoId: number, ep: number) =>
+    invoke<string | null>("download_local_url", { videoId, ep }),
+  dir: () => invoke<DownloadDir>("download_dir"),
+  setDir: (dir: string) => invoke<DownloadDir>("download_set_dir", { dir }),
+  resetDir: () => invoke<DownloadDir>("download_reset_dir"),
+};
+
 /* ── 更新检查 ───────────────────────────────────────────── */
 
 export type UpdateInfo = {

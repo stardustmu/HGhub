@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import Hls from "hls.js";
-import { fmtTime, platform, playlist } from "../api";
+import { fmtTime, isLocalMedia, platform, playlist } from "../api";
 import { mediaResource, observeHls, usePlayerDiagnostics } from "../playbackDiagnostics";
 import { usePlaybackActivity } from "../usePlaybackActivity";
 import { useSeekInput } from "../useSeekInput";
@@ -60,7 +60,8 @@ export default function Player({
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !src) return;
-    const url = playlist(src);
+    // 离线缓存的 src 已经是本地协议地址，不能再包一层 /hls
+    const url = isLocalMedia(src) ? src : playlist(src);
     recoverCountRef.current = 0;
     setErrMsg("");
     trace("source.load", { engine: Hls.isSupported() ? "hls.js" : "native", auto_play: autoPlay });

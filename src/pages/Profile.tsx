@@ -3,7 +3,7 @@ import { api, APP_VERSION, fmt, fmtTime, isMobile, platform } from "../api";
 import type { Detail } from "../types";
 import { useStore } from "../store";
 import { Avatar, Empty, Img } from "../components/ui";
-import { IChevR, IClock, ILogout, ISettings, IStar, IUser } from "../icons";
+import { IChevR, IClock, IDownload, ILogout, ISettings, IStar, IUser } from "../icons";
 
 /* 我的：结构固定（资料卡 + 我的收藏 / 观看历史）。
    收藏与观看记录都存在本地，所以未登录也照常展示；未登录时资料卡本身就是登录入口。 */
@@ -78,6 +78,17 @@ export default function Profile({ wide }: { wide: boolean }) {
             </span>
           </button>
         )}
+
+        {/* 我的下载：离线缓存入口 */}
+        <button onClick={() => push({ kind: "downloads" })}
+          className="mt-3 w-full h-11 rounded-(--r-md) bg-s1 elev-1 flex items-center gap-2.5 px-3.5 pressable a-rise">
+          <span className="w-7 h-7 rounded-full bg-s3 flex items-center justify-center text-primary">
+            <IDownload size={15} strokeWidth={1.8} />
+          </span>
+          <span className="text-[12.5px] font-semibold text-on">我的下载</span>
+          <span className="ml-auto text-[10.5px] text-mut">离线观看</span>
+          <IChevR size={14} className="text-dim" />
+        </button>
 
         {/* 我的内容 */}
         <div className="flex bg-s3 rounded-(--r-ctl) p-1 mt-4">

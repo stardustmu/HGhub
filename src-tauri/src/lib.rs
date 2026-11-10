@@ -1,4 +1,5 @@
 mod api;
+mod download;
 mod lines;
 mod logging;
 #[cfg(target_os = "macos")]
@@ -58,6 +59,8 @@ pub fn run() {
                 // 上次选择的线路（设置 → 线路）在启动时恢复
                 net::bind_base(&dir);
                 playback_log::bind(&dir);
+                // 离线缓存目录（默认跟着程序所在目录，可在设置里改），同时供 /dl 协议读取
+                download::bind(&dir);
                 let state: tauri::State<Api> = app.state();
                 state.session.bind(dir);
             }
@@ -167,6 +170,14 @@ pub fn run() {
             api::api_like,
             api::api_collect,
             api::api_follow,
+            download::download_start,
+            download::download_list,
+            download::download_cancel,
+            download::download_delete,
+            download::download_local_url,
+            download::download_dir,
+            download::download_set_dir,
+            download::download_reset_dir,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

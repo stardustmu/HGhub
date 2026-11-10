@@ -1,12 +1,12 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { api, APP_VERSION, hostOf, logLine, platform, type UpdateInfo } from "../api";
+import { api, APP_VERSION, downloads as dl, hostOf, logLine, platform, type DownloadDir, type UpdateInfo } from "../api";
 import { useStore } from "../store";
 import { Modal, Toggle } from "../components/ui";
 import LinePicker from "../components/LinePicker";
 import { copyPlaybackLog, initPlaybackLog, setPlaybackLog, usePlaybackLog } from "../playbackDiagnostics";
-import { IBack, IBoltF, IBroom, IChevR, IHeart, IInfo, ILink, ILockF, IMoon, IRefresh, ISettings, ISun, IVolMute } from "../icons";
+import { IBack, IBoltF, IBroom, IChevR, IDownload, IHeart, IInfo, ILink, ILockF, IMoon, IRefresh, ISettings, ISun, IVolMute } from "../icons";
 
-/* 独立设置页：线路 / 外观 / 播放 / 本地数据 / 清理缓存 / 网络诊断 / 关于
+/* 独立设置页：线路 / 外观 / 播放 / 下载目录 / 本地数据 / 清理缓存 / 网络诊断 / 关于
    入口：Windows 侧栏「设置」、Android「我的」右上角齿轮 */
 export default function Settings({ onBack, wide }: { onBack: () => void; wide: boolean }) {
   const { theme, setTheme, favs, history, muteOnStartup, setMuteOnStartup, strictSecurity, strictSecurityReady, securityPending, cliRelaxed, setStrictSecurity, toast } = useStore();
@@ -17,6 +17,10 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
   const [lineBase, setLineBase] = useState("");
   const [checking, setChecking] = useState(false);
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
+  const [dirInfo, setDirInfo] = useState<DownloadDir | null>(null);
+  const [dirOpen, setDirOpen] = useState(false);
+  const [dirDraft, setDirDraft] = useState("");
+  const [dirSaving, setDirSaving] = useState(false);
   const playbackLog = usePlaybackLog();
   const [copyingLog, setCopyingLog] = useState(false);
 
@@ -25,6 +29,25 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
   };
   useEffect(readLine, []);
   useEffect(() => { void initPlaybackLog(); }, []);
+  useEffect(() => { dl.dir().then((d) => { setDirInfo(d); setDirDraft(d.path); }).catch(() => {}); }, []);
+
+  /** 移动端下载目录只能是应用私有目录（写外部存储要额外权限），因此不提供编辑入口 */
+  const dirEditable = platform !== "android" && platform !== "ios";
+
+  const applyDir = async (next: () => Promise<DownloadDir>, okText: string) => {
+    setDirSaving(true);
+    try {
+      const d = await next();
+      setDirInfo(d);
+      setDirDraft(d.path);
+      setDirOpen(false);
+      toast(okText, "ok");
+    } catch (e) {
+      toast((e as Error).message || "目录不可用，请换一个", "info");
+    } finally {
+      setDirSaving(false);
+    }
+  };
 
   const checkUpdate = async () => {
     setChecking(true);
@@ -86,6 +109,25 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
               </div>
               <Toggle on={muteOnStartup} onChange={setMuteOnStartup} label="启动时静音" />
             </div>
+          </Section>
+
+          <Section title="下载">
+            <button
+              disabled={!dirEditable}
+              onClick={() => { setDirDraft(dirInfo?.path ?? ""); setDirOpen(true); }}
+              className="w-full flex items-center gap-3 px-3.5 py-3 text-left pressable disabled:opacity-100"
+            >
+              <span className="w-8 h-8 rounded-full bg-s3 flex items-center justify-center text-primary"><IDownload size={16} /></span>
+              <div className="flex-1 min-w-0">
+                <div className="text-[12.5px] text-on">下载目录</div>
+                <div className="text-[10.5px] text-mut break-all">
+                  {dirInfo
+                    ? `${dirInfo.custom ? "" : "程序目录 · "}${dirInfo.path}${dirInfo.writable ? "" : "（不可写）"}`
+                    : "读取中…"}
+                </div>
+              </div>
+              {dirEditable && <IChevR size={15} className="text-mut" />}
+            </button>
           </Section>
 
           <Section title="本地数据">
@@ -248,6 +290,45 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
           </div>
 
           <button onClick={() => setAbout(false)} className="mt-4 w-full h-9 rounded-(--r-ctl) bg-s3 text-[12.5px] text-on pressable">知道了</button>
+        </div>
+      </Modal>
+
+      <Modal open={dirOpen} onClose={() => setDirOpen(false)} width={392}>
+        <div className="p-5">
+          <div className="text-[14.5px] font-bold text-on">下载目录</div>
+          <p className="text-[11.5px] text-mut leading-relaxed mt-1.5">
+            离线缓存存到这里。默认放在程序所在目录，换到别的盘可以避免占满系统盘。
+          </p>
+          <input
+            value={dirDraft}
+            onChange={(e) => setDirDraft(e.target.value)}
+            spellCheck={false}
+            placeholder="例如 D:\HGhub下载"
+            className="mt-3 w-full h-9 rounded-(--r-ctl) bg-s3 px-3 text-[12px] text-on outline-none"
+          />
+          <div className="text-[10px] text-dim mt-1.5 break-all">默认：{dirInfo?.default_path || "程序所在目录/downloads"}</div>
+          {dirInfo && !dirInfo.writable && (
+            <div role="alert" className="text-[10.5px] text-danger mt-1.5">当前目录不可写，请换一个</div>
+          )}
+          <p className="text-[10.5px] text-mut mt-2.5 leading-relaxed">
+            换目录不会自动搬走已下载的剧集。想继续看旧目录里的，把路径填回原目录即可。
+          </p>
+          <div className="flex gap-2 mt-4">
+            <button
+              disabled={dirSaving}
+              onClick={() => void applyDir(() => dl.resetDir(), "已恢复默认下载目录")}
+              className="h-9 px-3 rounded-(--r-ctl) bg-s3 text-[12px] text-on/80 pressable disabled:opacity-60"
+            >
+              恢复默认
+            </button>
+            <button
+              disabled={dirSaving || !dirDraft.trim()}
+              onClick={() => void applyDir(() => dl.setDir(dirDraft), "下载目录已更新")}
+              className="flex-1 h-9 rounded-(--r-ctl) bg-primary text-[12.5px] font-semibold text-on-primary pressable disabled:opacity-60"
+            >
+              {dirSaving ? "保存中…" : "应用"}
+            </button>
+          </div>
         </div>
       </Modal>
 
