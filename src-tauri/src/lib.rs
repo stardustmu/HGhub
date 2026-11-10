@@ -178,6 +178,7 @@ pub fn run() {
             download::download_dir,
             download::download_set_dir,
             download::download_reset_dir,
+            download::download_export,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

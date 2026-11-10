@@ -154,6 +154,17 @@ export type DownloadDir = {
   writable: boolean;
 };
 
+/** 一集导出成单个视频文件的结果。`via=concat` 且 `ext=ts` 表示当前环境没有 ffmpeg。 */
+export type ExportInfo = {
+  path: string;
+  name: string;
+  bytes: number;
+  /** 实际扩展名：有 ffmpeg 时恒为 mp4；无 ffmpeg 且源为 TS 时是 ts */
+  ext: string;
+  /** "ffmpeg" = 无损重封装成标准 MP4；"concat" = 分片顺序拼接 */
+  via: string;
+};
+
 export const downloads = {
   list: () => invoke<DownloadItem[]>("download_list"),
   start: (videoId: number, ep: number, title: string, cover: string, url: string) =>
@@ -166,6 +177,9 @@ export const downloads = {
   dir: () => invoke<DownloadDir>("download_dir"),
   setDir: (dir: string) => invoke<DownloadDir>("download_set_dir", { dir }),
   resetDir: () => invoke<DownloadDir>("download_reset_dir"),
+  /** 把已下载的一集合并成单个视频文件，落在 <下载目录>/exports/ */
+  exportMp4: (videoId: number, ep: number) =>
+    invoke<ExportInfo>("download_export", { videoId, ep }),
 };
 
 /* ── 更新检查 ───────────────────────────────────────────── */
