@@ -1,0 +1,66 @@
+name: Build Windows (NSIS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: "目标架构（x64 覆盖绝大多数电脑）"
+        required: true
+        default: x64
+        type: choice
+        options:
+          - x64
+          - arm64
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: 安装 Rust (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc, aarch64-pc-windows-msvc
+
+      - name: 缓存 Cargo 依赖
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: 安装项目依赖
+        run: pnpm install --frozen-lockfile
+
+      # 显式指定 target 且只打 nsis，避免去尝试 deb/appimage
+      - name: 编译 Windows 安装包
+        shell: pwsh
+        run: |
+          if ("${{ inputs.arch }}" -eq "arm64") {
+            pnpm tauri build --target aarch64-pc-windows-msvc --bundles nsis
+          } else {
+            pnpm tauri build --target x86_64-pc-windows-msvc --bundles nsis
+          }
+
+      - name: 列出产物
+        shell: pwsh
+        run: Get-ChildItem -Recurse src-tauri/target -Include *.exe | Select-Object FullName, @{n='MB';e={[math]::Round($_.Length/1MB,1)}}
+
+      - name: 上传安装包
+        uses: actions/upload-artifact@v4
+        with:
+          name: hghub-windows-${{ inputs.arch }}
+          path: |
+            src-tauri/target/**/release/bundle/nsis/*.exe
+            src-tauri/target/**/release/*.exe
+          if-no-files-found: error
+          retention-days: 14
