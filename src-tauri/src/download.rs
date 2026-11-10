@@ -3,12 +3,16 @@
 //! 为什么放 Rust 侧：分片与 `EXT-X-KEY` 都要经过 [`crate::net::fetch_bytes`]（线路切换、
 //! 系统代理、UA/Referer 规则都封在里面）。前端直接 fetch 会绕开这些，还会被 CORS 拦住。
 //!
-//! 落盘结构（`<app_data_dir>/downloads`）：
+//! 落盘结构（默认 `<程序所在目录>/downloads`，可在设置里改到任意可写目录）：
 //! ```text
 //! <video_id>/ep<集>/index.m3u8      本地播放列表（相对路径分片，AES 已在下载时解开）
 //! <video_id>/ep<集>/seg-00000.ts    明文分片；fMP4 源为 init.mp4 + seg-00000.m4s
 //! <video_id>/ep<集>/meta.json       标题 / 封面 / 体积 / 完成时间（列表页扫描用）
 //! ```
+//!
+//! 目录选择顺序（见 [`bind`]）：用户指定（`<app_data_dir>/downloads.json`）→ 程序所在目录
+//! 下的 `downloads`（便携 / 可写时）→ `app_data_dir/downloads`。选程序目录是为了让免安装版
+//! 把视频留在自己的盘上，而不是塞进系统盘的用户目录。
 //!
 //! 下载时就解密（而不是保留密文 + key），好处有两个：key 地址带时效签名、过期就废；
 //! 明文分片后续要做 MP4 导出时直接顺序拼接即可，不需要再碰 AES。
@@ -26,6 +30,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 static ROOT: Lazy<Mutex<Option<PathBuf>>> = Lazy::new(|| Mutex::new(None));
+/// 用户自定义目录的落盘位置（`app_data_dir/downloads.json`），由 [`bind`] 绑定。
+static CONFIG_FILE: Lazy<Mutex<Option<PathBuf>>> = Lazy::new(|| Mutex::new(None));
+/// 默认目录（程序所在目录下的 `downloads`，不可写时退回 `app_data_dir/downloads`）。
+static DEFAULT_ROOT: Lazy<Mutex<Option<PathBuf>>> = Lazy::new(|| Mutex::new(None));
 static TASKS: Lazy<Mutex<Vec<Task>>> = Lazy::new(|| Mutex::new(Vec::new()));
 static CANCELS: Lazy<Mutex<HashMap<String, Arc<AtomicBool>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
@@ -132,16 +140,148 @@ struct Media {
 
 /* ───────────────────────── 目录 ───────────────────────── */
 
+/// 目录是否可用：能建出来、且能真的写进文件。
+///
+/// 只判断 `is_dir()` 不够——免安装版被放在 `Program Files` 下时目录存在但普通权限写不进去，
+/// 那样每集都会在下到第一个分片时才失败，体验很差。这里用一次探针写入提前判掉。
+fn ensure_writable(path: &Path) -> bool {
+    if std::fs::create_dir_all(path).is_err() {
+        return false;
+    }
+    let probe = path.join(".hghub-write-test");
+    match std::fs::write(&probe, b"1") {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// 默认下载目录：程序所在目录下的 `downloads`；写不进去（如装在 Program Files，
+/// 或移动端 exe 位于只读的 app 包内）才退回应用数据目录。
+///
+/// 这里刻意不用 `#[cfg(desktop)]` 分支：能不能写本身就是跨平台一致的判据，
+/// 靠探针写入判断比按平台猜更可靠（Android 上 `current_exe()` 指向 lib 目录，自然写成失败）。
+fn default_root(app_data: &Path) -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let beside = parent.join("downloads");
+            if ensure_writable(&beside) {
+                return beside;
+            }
+        }
+    }
+    let fallback = app_data.join("downloads");
+    let _ = std::fs::create_dir_all(&fallback);
+    fallback
+}
+
 pub fn bind(dir: &Path) {
-    let root = dir.join("downloads");
-    let _ = std::fs::create_dir_all(&root);
+    let cfg = dir.join("downloads.json");
+    let default = default_root(dir);
+
+    // 用户指定的目录优先；但盘符没挂上/变成只读时不能让整个下载功能瘫痪，退回默认目录。
+    let mut chosen = default.clone();
+    if let Ok(text) = std::fs::read_to_string(&cfg) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(custom) = v.get("dir").and_then(|x| x.as_str()) {
+                let p = PathBuf::from(custom.trim());
+                if p.is_absolute() && ensure_writable(&p) {
+                    chosen = p;
+                }
+            }
+        }
+    }
+    let _ = std::fs::create_dir_all(&chosen);
+
     if let Ok(mut g) = ROOT.lock() {
-        *g = Some(root);
+        *g = Some(chosen);
+    }
+    if let Ok(mut g) = CONFIG_FILE.lock() {
+        *g = Some(cfg);
+    }
+    if let Ok(mut g) = DEFAULT_ROOT.lock() {
+        *g = Some(default);
     }
 }
 
 pub fn root() -> Option<PathBuf> {
     ROOT.lock().ok().and_then(|g| g.clone())
+}
+
+fn default_dir() -> Option<PathBuf> {
+    DEFAULT_ROOT.lock().ok().and_then(|g| g.clone())
+}
+
+fn dir_info() -> DirInfo {
+    let path = root().unwrap_or_default();
+    let default = default_dir().unwrap_or_default();
+    DirInfo {
+        path: path.display().to_string(),
+        default_path: default.display().to_string(),
+        custom: !path.as_os_str().is_empty() && path != default,
+        writable: !path.as_os_str().is_empty() && ensure_writable(&path),
+    }
+}
+
+/// 当前下载目录，供设置页展示。
+#[derive(Clone, Serialize)]
+pub struct DirInfo {
+    pub path: String,
+    pub default_path: String,
+    /// 是否用户手动指定（false 表示跟随程序目录）
+    pub custom: bool,
+    pub writable: bool,
+}
+
+#[tauri::command]
+pub fn download_dir() -> DirInfo {
+    dir_info()
+}
+
+/// 改下载目录：必须是绝对路径且真的能写。已有的离线文件不会自动搬走。
+#[tauri::command]
+pub fn download_set_dir(dir: String) -> Result<DirInfo, String> {
+    let raw = dir.trim().trim_matches('"');
+    if raw.is_empty() {
+        return Err("目录不能为空".into());
+    }
+    let path = PathBuf::from(raw);
+    if !path.is_absolute() {
+        return Err("请填绝对路径，例如 D:\\HGhub下载".into());
+    }
+    if path.is_file() {
+        return Err("这个路径是个文件，请选目录".into());
+    }
+    if !ensure_writable(&path) {
+        return Err(format!("目录不可写：{}", path.display()));
+    }
+    if let Ok(mut g) = ROOT.lock() {
+        *g = Some(path.clone());
+    }
+    if let Some(cfg) = CONFIG_FILE.lock().ok().and_then(|g| g.clone()) {
+        let _ = std::fs::write(
+            cfg,
+            serde_json::json!({ "dir": path.display().to_string() }).to_string(),
+        );
+    }
+    Ok(dir_info())
+}
+
+/// 恢复成默认目录（程序所在目录下的 `downloads`）。
+#[tauri::command]
+pub fn download_reset_dir() -> Result<DirInfo, String> {
+    let default = default_dir().ok_or_else(|| "下载目录尚未初始化".to_string())?;
+    let _ = ensure_writable(&default);
+    if let Ok(mut g) = ROOT.lock() {
+        *g = Some(default);
+    }
+    // 直接删配置文件，下次启动走默认推导（含“程序目录不可写就退回应用数据目录”的判断）
+    if let Some(cfg) = CONFIG_FILE.lock().ok().and_then(|g| g.clone()) {
+        let _ = std::fs::remove_file(cfg);
+    }
+    Ok(dir_info())
 }
 
 fn now() -> i64 {
@@ -740,6 +880,21 @@ mod tests {
         assert!(key.uri.ends_with("k.bin?auth_key=1"));
         assert_eq!(key.iv.expect("iv")[0], 0x01);
         assert!(media.unsupported.is_none());
+    }
+
+    #[test]
+    fn ensure_writable_rejects_a_file_path() {
+        let dir = std::env::temp_dir().join("hghub-writable-probe-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(ensure_writable(&dir), "空目录应可写");
+        // 探针文件不该留下
+        assert!(!dir.join(".hghub-write-test").exists());
+
+        // 指向一个已存在的文件时，create_dir_all 会失败
+        let file = dir.join("not-a-dir");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(!ensure_writable(&file));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
