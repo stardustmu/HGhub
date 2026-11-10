@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { downloads as dl, type DownloadItem } from "./api";
 
 /** 极简异步加载 hook：返回数据、加载态、错误与手动重载。 */
 export function useAsync<T>(fn: () => Promise<T>, deps: unknown[] = []) {
@@ -83,4 +84,41 @@ export function usePaged<T>(fetcher: (page: number) => Promise<{ items: T[]; pag
   }, [page]);
 
   return { items, loading, error, loadMore, hasMore: page < pages, reset };
+}
+
+/** 下载任务轮询：有排队/进行中的任务时按 `interval` 刷新，空闲时放慢到 2.5s。 */
+export function useDownloads(active = true, interval = 1000) {
+  const [items, setItems] = useState<DownloadItem[]>([]);
+  const itemsRef = useRef<DownloadItem[]>([]);
+  itemsRef.current = items;
+
+  const refresh = useCallback(async () => {
+    try {
+      const list = await dl.list();
+      setItems(list);
+      return list;
+    } catch {
+      return itemsRef.current;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!active) return undefined;
+    let alive = true;
+    let timer = 0;
+    const tick = () => {
+      refresh().finally(() => {
+        if (!alive) return;
+        const busy = itemsRef.current.some((i) => i.status === "running" || i.status === "queued");
+        timer = window.setTimeout(tick, busy ? interval : Math.max(interval, 2500));
+      });
+    };
+    tick();
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [active, interval, refresh]);
+
+  return { items, refresh };
 }

@@ -347,7 +347,90 @@ fn segment_response(
     )
 }
 
-/// 统一入口：`<LOCAL_ORIGIN>/img?u=` / `hls?u=` / `seg?u=`
+/// 离线内容的 MIME：按扩展名判断，下载目录里只有这几种文件。
+fn local_mime(rel: &str) -> &'static str {
+    let lower = rel.to_ascii_lowercase();
+    if lower.ends_with(".m3u8") {
+        "application/vnd.apple.mpegurl"
+    } else if lower.ends_with(".ts") {
+        "video/mp2t"
+    } else if lower.ends_with(".m4s") || lower.ends_with(".mp4") {
+        "video/mp4"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+/// 把本地播放列表里的相对分片名补成本协议地址（见 [`serve_local`]）。
+fn rewrite_local(text: &str, dir: &str, origin: &str) -> String {
+    let link = |name: &str| {
+        let rel = if dir.is_empty() {
+            name.to_string()
+        } else {
+            format!("{dir}/{name}")
+        };
+        format!("{origin}/dl?u={}", enc(&rel))
+    };
+    let mut out = String::with_capacity(text.len() + 256);
+    for raw in text.trim_start_matches('\u{feff}').lines() {
+        let line = raw.trim_end();
+        if line.is_empty() {
+            out.push('\n');
+        } else if line.starts_with('#') {
+            if line.contains("URI=\"") {
+                // #EXT-X-MAP 的 init.mp4 同样要换成本地地址
+                let absolute = map_uri_attributes(line, |uri| link(uri));
+                out.push_str(&absolute);
+                out.push('\n');
+            } else {
+                out.push_str(line);
+                out.push('\n');
+            }
+        } else {
+            out.push_str(&link(line.trim()));
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// 读下载目录里的文件。`rel` 是相对 `<app_data>/downloads` 的路径，只允许该目录内的文件。
+fn serve_local(rel: &str, origin: &str) -> Response<Vec<u8>> {
+    if rel.is_empty()
+        || rel.contains("..")
+        || rel.starts_with('/')
+        || rel.contains('\\')
+        || rel.contains(':')
+    {
+        return respond(400, "text/plain", b"bad path".to_vec(), "no-store");
+    }
+    let Some(root) = crate::download::root() else {
+        return respond(404, "text/plain", b"downloads not ready".to_vec(), "no-store");
+    };
+    let (Ok(root_real), Ok(file_real)) = (root.canonicalize(), root.join(rel).canonicalize())
+    else {
+        return respond(404, "text/plain", b"not found".to_vec(), "no-store");
+    };
+    if !file_real.starts_with(&root_real) {
+        return respond(403, "text/plain", b"forbidden".to_vec(), "no-store");
+    }
+    let Ok(bytes) = std::fs::read(&file_real) else {
+        return respond(404, "text/plain", b"not found".to_vec(), "no-store");
+    };
+    if local_mime(rel) == "application/vnd.apple.mpegurl" {
+        let text = String::from_utf8_lossy(&bytes);
+        let dir = rel.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        return respond(
+            200,
+            "application/vnd.apple.mpegurl",
+            rewrite_local(&text, dir, origin).into_bytes(),
+            "no-store",
+        );
+    }
+    respond(200, local_mime(rel), bytes, "public, max-age=3600")
+}
+
+/// 统一入口：`<LOCAL_ORIGIN>/img?u=` / `hls?u=` / `seg?u=` / `dl?u=`
 ///
 /// `origin` 是本平台自定义协议的完整基址，见 [`LOCAL_ORIGIN`]；用于改写 m3u8 里的
 /// 分片与 key 地址。正常情况下调用方直接传 [`LOCAL_ORIGIN`]。
@@ -367,6 +450,7 @@ pub async fn handle(path: &str, query: &str, origin: &str) -> Response<Vec<u8>> 
         "/img" => "image",
         "/hls" => "playlist",
         "/seg" => "segment_or_key",
+        "/dl" => "local",
         _ => "unknown",
     };
     crate::playback_log::record(
@@ -395,6 +479,7 @@ pub async fn handle(path: &str, query: &str, origin: &str) -> Response<Vec<u8>> 
             }
             Err(e) => respond(502, "text/plain", e.into_bytes(), "no-store"),
         },
+        "/dl" => serve_local(&target, origin),
         _ => respond(404, "text/plain", b"not found".to_vec(), "no-store"),
     };
     crate::playback_log::record(

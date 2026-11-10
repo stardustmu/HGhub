@@ -27,6 +27,7 @@ export type Page =
   | { kind: "channel"; key: string; cate: string; name: string }
   | { kind: "ranks"; key: string }
   | { kind: "settings"; key: string }
+  | { kind: "downloads"; key: string }
   | { kind: "posts"; key: string }
   | { kind: "post"; key: string; id: number };
 
@@ -35,6 +36,7 @@ export type PageInput =
   | { kind: "channel"; cate: string; name: string }
   | { kind: "ranks" }
   | { kind: "settings" }
+  | { kind: "downloads" }
   | { kind: "posts" }
   | { kind: "post"; id: number };
 
