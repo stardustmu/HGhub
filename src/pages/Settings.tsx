@@ -4,6 +4,7 @@ import { useStore } from "../store";
 import { Modal, Toggle } from "../components/ui";
 import LinePicker from "../components/LinePicker";
 import { copyPlaybackLog, initPlaybackLog, setPlaybackLog, usePlaybackLog } from "../playbackDiagnostics";
+import { setSiteBase } from "../html";
 import { IBack, IBoltF, IBroom, IChevR, IDownload, IHeart, IInfo, ILink, ILockF, IMoon, IRefresh, ISettings, ISun, IVolMute } from "../icons";
 
 /* 独立设置页：线路 / 外观 / 播放 / 下载目录 / 本地数据 / 清理缓存 / 网络诊断 / 关于
@@ -25,7 +26,7 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
   const [copyingLog, setCopyingLog] = useState(false);
 
   const readLine = () => {
-    api.lineState().then((s) => setLineBase(s.base)).catch(() => {});
+    api.lineState().then((s) => { setLineBase(s.base); setSiteBase(s.base); }).catch(() => {});
   };
   useEffect(readLine, []);
   useEffect(() => { void initPlaybackLog(); }, []);
@@ -276,10 +277,10 @@ export default function Settings({ onBack, wide }: { onBack: () => void; wide: b
               <span className="text-[12px] text-on/85">github.com/Minireel/HGhub</span>
               <span className="ml-auto text-[10.5px] text-primary">复制</span>
             </button>
-            <button onClick={() => { navigator.clipboard?.writeText("https://huangguoai.com").then(() => toast("站点地址已复制", "ok")).catch(() => {}); }}
+            <button onClick={() => { const site = lineBase || "https://thu.qxeylvrkf.cc"; navigator.clipboard?.writeText(site).then(() => toast("站点地址已复制", "ok")).catch(() => {}); }}
               className="w-full flex items-center gap-2 py-2.5 text-left pressable">
               <ILink size={15} className="text-mut" />
-              <span className="text-[12px] text-on/85">huangguoai.com</span>
+              <span className="text-[12px] text-on/85">{hostOf(lineBase || "https://thu.qxeylvrkf.cc")}</span>
               <span className="ml-auto text-[10.5px] text-primary">复制</span>
             </button>
             <div className="flex items-center gap-2 py-2.5">

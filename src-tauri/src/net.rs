@@ -1,7 +1,8 @@
 //! 网络层：与上游站点对话。
 //!
-//! 站点把全部 `/api/**` 调用收敛成 `POST /api/edge/request` 的信封，
-//! 我们只实现这一个入口，其余接口都是「填 path」。
+//! 业务接口（`/api/**`）在 2026-11 换成了 `dx150-edge-v1` 加密信封，
+//! 由 [`crate::edge`] 负责握手、加密与通道选择；本文件只保留线路、代理、DNS 固定、
+//! 超时与重试这些通用部分，[`edge`] 是两者的接缝。
 //!
 //! # 代理（用户反馈「浏览器能开、HGhub 打不开」的根因就在这里）
 //!
@@ -20,8 +21,6 @@
 //! `net_diag` 命令会输出 DNS/HTTP/环境变量快照。
 
 use crate::network_policy;
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine;
 use once_cell::sync::Lazy;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -31,7 +30,11 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 /// 默认上游（固定线路 1）。
-pub const DEFAULT_BASE: &str = "https://huangguoai.com";
+///
+/// 站点 2026-11 换了域名体系：老的 `huangguoai.com` / `huangguoai.ai` 已解析不到，
+/// 新线路是「高校前缀 + 主域」的镜像（见地址发布页 `publish.js`）。这里取实测可用的一条；
+/// 其余线路仍可在「线路」里从发布页拉取。
+pub const DEFAULT_BASE: &str = "https://thu.qxeylvrkf.cc";
 
 /// 当前上游基址（不带结尾斜杠）。可在设置里切到固定线路 2 或镜像线路，运行时立即生效。
 static BASE: Lazy<RwLock<String>> = Lazy::new(|| RwLock::new(DEFAULT_BASE.to_string()));
@@ -59,8 +62,45 @@ pub fn normalize_base(raw: &str) -> Option<String> {
 }
 
 /// 远端发布页只提供游客镜像，不能扩展账号密码的信任范围。
+///
+/// 站点会轮换主域，这里按「后缀」匹配而不是写死完整域名；换域名时只需补一条后缀。
+const TRUSTED_SUFFIXES: [&str; 4] = [
+    "huangguoai.com",
+    "huangguoai.ai",
+    "qxeylvrkf.cc",
+    "xxslfswu.cc",
+];
+
 pub fn trusted_auth_origin(origin: &str) -> bool {
-    matches!(origin, "https://huangguoai.com" | "https://huangguoai.ai")
+    let Some(host) = url::Url::parse(origin)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+    else {
+        return false;
+    };
+    TRUSTED_SUFFIXES
+        .iter()
+        .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
+}
+
+/// 已下线的域名：这些线路的接口整体停用，读到旧配置必须自动迁回默认线路，
+/// 否则升级后启动就卡在「线路不可用」上（用户不会想到要手动切线路）。
+const RETIRED_HOSTS: [&str; 4] = [
+    "huangguoai.com",
+    "huangguoai.ai",
+    "rlhjeyuvw.cc",
+    "adihsppe.cc",
+];
+
+fn retired_host(origin: &str) -> bool {
+    url::Url::parse(origin)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .is_some_and(|host| {
+            RETIRED_HOSTS
+                .iter()
+                .any(|dead| host == *dead || host.ends_with(&format!(".{dead}")))
+        })
 }
 
 /// 启动时读回上次选择的线路（文件不存在 / 内容坏了就保持默认）。
@@ -69,13 +109,20 @@ pub fn bind_base(dir: &std::path::Path) {
     let path = dir.join("line.json");
     if let Ok(text) = std::fs::read_to_string(&path) {
         if let Ok(v) = serde_json::from_str::<Value>(&text) {
-            if let Some(next) = v
+            if let Some(saved) = v
                 .get("base")
                 .and_then(|x| x.as_str())
                 .and_then(normalize_base)
             {
-                if let Ok(mut cur) = BASE.write() {
-                    *cur = next;
+                if retired_host(&saved) {
+                    // 旧线路已作废：回到默认线路，并把文件改成新值，避免每次启动重复判断。
+                    let _ = std::fs::write(&path, json!({ "base": DEFAULT_BASE }).to_string());
+                    crate::playback_log::record(
+                        "line.retired",
+                        json!({"line_host": url::Url::parse(&saved).ok().and_then(|u| u.host_str().map(str::to_owned))}),
+                    );
+                } else if let Ok(mut cur) = BASE.write() {
+                    *cur = saved;
                 }
             }
         }
@@ -242,6 +289,29 @@ pub async fn get(
     })
     .await
     .map_err(|_| "请求超时".to_string())?
+}
+
+/// 业务接口的加密信封是 POST + JSON：需要状态码和原始文本，所以不复用 [`get`]。
+///
+/// 目标检查、DNS 固定与代理设置都走 [`client_for`]，与其它请求同一条安全策略。
+pub(crate) async fn post_json(
+    url: &str,
+    referer: &str,
+    body: &Value,
+) -> Result<(u16, String), String> {
+    let (target, http) = client_for(url).await?;
+    let response = http
+        .post(target)
+        .header("Accept", "application/json")
+        .header("Referer", referer)
+        .timeout(Duration::from_secs(20))
+        .json(body)
+        .send()
+        .await
+        .map_err(|e| err_text(&e))?;
+    let status = response.status().as_u16();
+    let text = response.text().await.map_err(|e| err_text(&e))?;
+    Ok((status, text))
 }
 
 /// 只返回代理的协议/主机/端口；解析失败时隐藏整个值，绝不回传认证或查询参数。
@@ -430,7 +500,9 @@ fn edge_operation(path: &str) -> &'static str {
     let path = path.split('?').next().unwrap_or("");
     if path.starts_with("/api/videos/category/") {
         "category"
-    } else if path.starts_with("/api/videos/") && (path.ends_with("/play") || path.ends_with("/playback")) {
+    } else if path.starts_with("/api/videos/")
+        && (path.ends_with("/play") || path.ends_with("/playback"))
+    {
         "play"
     } else if path == "/api/videos" {
         "feed"
@@ -452,6 +524,7 @@ fn edge_operation(path: &str) -> &'static str {
 }
 
 /// 仅无请求体、无凭据的逻辑 GET 可以迁移网关；信封本身仍使用 POST。
+#[allow(dead_code)] // 仅单测覆盖：新协议不再手工跟随重定向
 fn edge_redirect_target(
     current: &url::Url,
     status: u16,
@@ -464,7 +537,9 @@ fn edge_redirect_target(
     network_policy::redirect_target(current, location)
 }
 
-/// 业务请求：走边缘信封。
+/// 业务请求：走站点新的加密信封（实现见 `crate::edge`）。
+///
+/// 这里只负责线路校验、日志与结果拆包；握手、加密与通道选择都在 `edge` 模块里。
 pub async fn edge(
     origin: &str,
     method: &str,
@@ -483,111 +558,37 @@ pub async fn edge(
     {
         return Err("镜像线路仅供游客浏览；登录/注册请切换到固定线路".into());
     }
-    let (encoded, ctype) = match &body {
-        Some(v) => (
-            B64.encode(serde_json::to_vec(v).map_err(|e| e.to_string())?),
-            "application/json",
-        ),
-        None => (String::new(), ""),
-    };
-    let envelope = json!({
-        "method": method,
-        "path": path,
-        "body": encoded,
-        "content_type": ctype,
-    });
-
-    let url = format!("{cur}/api/edge/request");
-    let referer = format!("{cur}/");
-    let token = token.map(|s| s.to_string());
 
     static NEXT_EDGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let request = NEXT_EDGE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let line_host = url::Url::parse(&cur)
-        .unwrap()
-        .host_str()
-        .unwrap()
-        .to_string();
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_default();
     let operation = edge_operation(path);
-    let mut attempt = 0;
-    let guest_get = method.eq_ignore_ascii_case("GET") && body.is_none() && token.is_none();
     // 取播放地址的 POST 没有副作用，和 GET 一样允许重试
     let can_retry = (method.eq_ignore_ascii_case("GET") && body.is_none())
         || (method.eq_ignore_ascii_case("POST") && operation == "play");
+    let mut attempt = 0;
     let value = with_retry(can_retry, || {
         attempt += 1;
         let attempt = attempt;
-        let envelope = envelope.clone();
-        let token = token.clone();
-        let url = url.clone();
-        let referer = referer.clone();
+        let cur = cur.clone();
+        let path = path.to_string();
+        let body = body.clone();
+        let token = token.map(str::to_owned);
         let line_host = line_host.clone();
         async move {
             let started = Instant::now();
             crate::playback_log::record("api.begin", json!({"request": request, "attempt": attempt, "operation": operation, "method": method, "line_host": line_host}));
-            let mut status_code = None;
-            let mut headers_ms = None;
-            let mut target_host = line_host.clone();
-            let mut response_kind = "unknown";
-            let mut gateway = "other";
-            let result = async {
-                let mut next = network_policy::parse_target(&url)?;
-                for hop in 0..=5 {
-                    let (target, client) = client_for(next.as_str()).await?;
-                    target_host = target.host_str().unwrap_or("").to_string();
-                    let mut req = client
-                        .post(target.clone())
-                        .header("Accept", "application/json")
-                        .header("Referer", &referer)
-                        .json(&envelope);
-                    if let Some(t) = token.as_deref() {
-                        if !t.is_empty() {
-                            req = req.header("Authorization", format!("Bearer {t}"));
-                        }
-                    }
-                    let resp = req.send().await.map_err(|e| err_text(&e))?;
-                    let status = resp.status();
-                    status_code = Some(status.as_u16());
-                    headers_ms = Some(started.elapsed().as_millis() as u64);
-                    let ctype = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("");
-                    response_kind = if ctype.contains("json") { "json" } else if ctype.contains("html") { "html" } else { "other" };
-                    gateway = if resp.headers().contains_key("x-amz-cf-id") { "cloudfront" } else if resp.headers().contains_key("cf-ray") { "cloudflare" } else { "other" };
-                    // 逐跳重建并检查客户端；不自动把信封 POST 改成无信封 GET。
-                    if status.is_redirection() {
-                        if hop == 5 {
-                            return Err("重定向次数超过限制".into());
-                        }
-                        let location = resp
-                            .headers()
-                            .get(reqwest::header::LOCATION)
-                            .and_then(|h| h.to_str().ok())
-                            .ok_or("重定向缺少有效 Location")?;
-                        next = edge_redirect_target(&target, status.as_u16(), location, guest_get)?;
-                        continue;
-                    }
-                    let text = resp.text().await.map_err(|e| err_text(&e))?;
-                    if status.as_u16() == 401 || status.as_u16() == 403 {
-                        return Err("401".to_string());
-                    }
-                    if !status.is_success() {
-                        return Err(format!(
-                            "HTTP {status}: {}",
-                            text.chars().take(160).collect::<String>()
-                        ));
-                    }
-                    if text.trim().is_empty() {
-                        return Ok(Value::Null);
-                    }
-                    return serde_json::from_str::<Value>(&text)
-                        .map_err(|e| format!("{e}: {}", text.chars().take(160).collect::<String>()));
-                }
-                Err("重定向次数超过限制".into())
-            }.await;
+            let result = crate::edge::call(&cur, method, &path, body.as_ref(), token.as_deref()).await;
             crate::playback_log::record("api.end", json!({
                 "request": request, "attempt": attempt, "operation": operation, "method": method,
-                "line_host": line_host, "target_host": target_host, "status": status_code,
-                "headers_ms": headers_ms, "elapsed_ms": started.elapsed().as_millis() as u64,
-                "response_kind": response_kind, "gateway": gateway,
+                "line_host": line_host, "target_host": line_host,
+                "status": result.as_ref().ok().and_then(|v: &Value| v.get("status")).and_then(Value::as_i64),
+                "headers_ms": started.elapsed().as_millis() as u64,
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+                "response_kind": "json", "gateway": "edge",
                 "business_status": result.as_ref().ok().and_then(|v: &Value| v.get("status")).and_then(Value::as_i64),
                 "error_kind": result.as_ref().err().map(|e: &String| crate::playback_log::error_kind(e)),
                 "retryable": can_retry && result.as_ref().err().is_some_and(|e| retryable_error(e)),

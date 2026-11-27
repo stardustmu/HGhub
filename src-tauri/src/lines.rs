@@ -8,9 +8,14 @@ use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
 /// 固定线路：写死在客户端里，不依赖任何外部页面。
-pub const FIXED: [(&str, &str); 2] = [
-    ("固定线路 1", "https://huangguoai.com"),
-    ("固定线路 2", "https://huangguoai.ai"),
+///
+/// 站点 2026-11 换了域名：`huangguoai.com` / `.ai` 已无法解析，现行线路是
+/// 「高校前缀 + 主域」的镜像。主域再轮换时，改这里 + `net::TRUSTED_SUFFIXES` 即可。
+pub const FIXED: [(&str, &str); 4] = [
+    ("线路 1 · 清华", "https://thu.qxeylvrkf.cc"),
+    ("线路 2 · 北大", "https://pku.qxeylvrkf.cc"),
+    ("线路 3 · 复旦", "https://fdu.qxeylvrkf.cc"),
+    ("线路 4 · 备用主域", "https://thu.xxslfswu.cc"),
 ];
 
 const PUBLISH_PAGE: &str = "https://huangguoai.pages.dev/";

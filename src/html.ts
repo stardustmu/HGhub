@@ -1,8 +1,14 @@
 import { LOCAL } from "./api";
 import DOMPurify from "dompurify";
 
-/** 站点根地址：正文里的相对路径要补全 */
-const SITE = "https://huangguoai.com";
+/** 站点根地址：正文里的相对路径要补全。站点换域名后由线路状态刷新（见 setSiteBase）。 */
+let SITE = "https://thu.qxeylvrkf.cc";
+
+/** 线路切换 / 启动读取线路后同步，保证相对路径补全到当前可用的站点。 */
+export function setSiteBase(base: string): void {
+  const trimmed = (base || "").trim().replace(/\/+$/, "");
+  if (/^https:\/\//i.test(trimmed)) SITE = trimmed;
+}
 // 启动前默认严格；有效状态只由 Rust app_boot / security_set 返回值更新。
 let strictSecurity = true;
 

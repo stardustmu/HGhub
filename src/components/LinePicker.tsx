@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { setSiteBase } from "../html";
 import { api, hostOf, isMobile, type LineItem, type LineProbe, type LineState } from "../api";
 import { useStore } from "../store";
 import { Modal, Sheet } from "./ui";
@@ -43,7 +44,7 @@ export default function LinePicker({ open, onClose }: { open: boolean; onClose: 
   const [switching, setSwitching] = useState("");
 
   const readState = () => {
-    api.lineState().then(setState).catch((e) => toast((e as Error).message || "读取线路失败", "info"));
+    api.lineState().then((r) => { setState(r); setSiteBase(r.base); }).catch((e) => toast((e as Error).message || "读取线路失败", "info"));
   };
 
   const readMirrors = async () => {
