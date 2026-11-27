@@ -11,6 +11,10 @@ on:
         options:
           - x64
           - arm64
+  # 推 main 自动出 x64 安装包（workflow_dispatch 的输入在 push 时为空，
+  # 下面按非 arm64 走 x64 分支）。不想自动构建就把这段删掉。
+  push:
+    branches: [main]
 
 jobs:
   windows:
